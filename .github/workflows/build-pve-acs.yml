@@ -51,7 +51,6 @@ jobs:
       - name: Install build tools
         run: |
           sudo apt-get update
-
           sudo apt-get install -y \
             git \
             ca-certificates \
@@ -61,6 +60,11 @@ jobs:
             fakeroot \
             patch \
             python3 \
+            python3-all-dev \
+            python3-sphinx \
+            dh-python \
+            dh-autoreconf \
+            debhelper \
             rsync
 
       # 3. Clone PVE kernel
