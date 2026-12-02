@@ -67,7 +67,7 @@ jobs:
       - name: Clone PVE kernel
         run: |
           git clone \
-            https://github.com/proxmox/pve-kernel.git \
+            https://git.proxmox.com/git/pve-kernel.git \
             workdir
 
           cd workdir
