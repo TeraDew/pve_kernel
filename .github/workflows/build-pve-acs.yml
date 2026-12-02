@@ -1,0 +1,263 @@
+
+name: Build PVE 9 J3455 ACS Override Kernel
+
+on:
+  workflow_dispatch:
+    inputs:
+      pve_kernel_ref:
+        description: "pve-kernel Git branch, tag or commit"
+        required: true
+        default: "master"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-kernel:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+
+    env:
+      PVE_KERNEL_REF: ${{ inputs.pve_kernel_ref }}
+      DEBIAN_FRONTEND: noninteractive
+
+    steps:
+
+      # 1. Free disk space
+      - name: Free disk space
+        run: |
+          df -h /
+
+          sudo rm -rf \
+            /usr/local/lib/android \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /usr/local/share/boost \
+            /usr/local/lib/node_modules
+
+          sudo apt-get clean
+
+          df -h /
+
+          FREE_GB=$(df -BG --output=avail / | tail -1 | tr -dc '0-9')
+
+          if [ "$FREE_GB" -lt 25 ]; then
+            echo "ERROR: Less than 25GB disk space available"
+            exit 1
+          fi
+
+      # 2. Install base dependencies
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+
+          sudo apt-get install -y \
+            git \
+            ca-certificates \
+            build-essential \
+            devscripts \
+            equivs \
+            fakeroot \
+            patch \
+            python3 \
+            rsync
+
+      # 3. Clone PVE kernel
+      - name: Clone PVE kernel
+        run: |
+          git clone \
+            https://github.com/proxmox/pve-kernel.git \
+            workdir
+
+          cd workdir
+
+          git checkout "$PVE_KERNEL_REF"
+
+          git submodule update --init --recursive
+
+          echo "================================"
+          echo "PVE kernel source information"
+          echo "================================"
+
+          git log -1 --oneline
+          git submodule status
+
+          grep -E '^(KERNEL_MAJ|KERNEL_MIN|KERNEL_PATCHLEVEL|KREL)=' Makefile
+
+      # 4. Modify ACS patch
+      - name: Apply J3455 ACS modification
+        run: |
+          cd workdir
+
+          python3 <<'PY'
+          import re
+          from pathlib import Path
+
+          patch_dir = Path("patches/kernel")
+
+          matches = []
+
+          for path in patch_dir.glob("*.patch"):
+              content = path.read_text(
+                  encoding="utf-8",
+                  errors="replace"
+              )
+
+              if "pci_find_ext_capability(dev, PCI_EXT_CAP_ID_ACS)" in content:
+                  matches.append(path)
+
+          if len(matches) != 1:
+              raise RuntimeError(
+                  f"Expected exactly one ACS patch, found: {matches}"
+              )
+
+          patch = matches[0]
+
+          print(f"ACS patch: {patch}")
+
+          lines = patch.read_text(
+              encoding="utf-8"
+          ).splitlines(keepends=True)
+
+          pattern = re.compile(
+              r"^(\+[ \t]*)"
+              r"pci_find_ext_capability"
+              r"\(dev, PCI_EXT_CAP_ID_ACS\)\)"
+              r"([ \t]*)(\r?\n)?$"
+          )
+
+          count = 0
+          new_lines = []
+
+          for line in lines:
+              match = pattern.match(line)
+
+              if match:
+                  newline = match.group(3) or ""
+                  new_lines.append(
+                      match.group(1) + "false)" +
+                      match.group(2) + newline
+                  )
+                  count += 1
+              else:
+                  new_lines.append(line)
+
+          if count != 1:
+              raise RuntimeError(
+                  f"Expected one ACS condition, modified {count}"
+              )
+
+          patch.write_text(
+              "".join(new_lines),
+              encoding="utf-8"
+          )
+
+          print("ACS modification completed")
+          PY
+
+          # Verify patch modification
+          git diff --check
+          git diff -- patches/kernel/
+
+      # 5. Give custom kernel a unique package name
+      - name: Set custom kernel suffix
+        run: |
+          cd workdir
+
+          grep -q '^KREL_EXTRA=' Makefile
+
+          sed -i \
+            's/^KREL_EXTRA=.*/KREL_EXTRA=-acs/' \
+            Makefile
+
+          grep '^KREL_EXTRA=' Makefile
+
+      # 6. Prepare kernel build directory
+      - name: Prepare kernel build
+        run: |
+          cd workdir
+
+          make build-dir-fresh
+
+          BUILD_DIR=$(find . -maxdepth 1 \
+            -type d -name 'proxmox-kernel-*' | head -n 1)
+
+          if [ -z "$BUILD_DIR" ]; then
+            echo "ERROR: Build directory not found"
+            exit 1
+          fi
+
+          echo "BUILD_DIR=$BUILD_DIR" >> "$GITHUB_ENV"
+
+          echo "Build directory: $BUILD_DIR"
+
+          # Verify that the modified ACS patch was applied
+          SOURCE="$BUILD_DIR/ubuntu-kernel/drivers/pci/quirks.c"
+
+          grep -n -A3 -B2 'false)' "$SOURCE"
+
+          grep -q 'false)' "$SOURCE" || {
+            echo "ERROR: ACS modification not found in kernel source"
+            exit 1
+          }
+
+      # 7. Install automatic build dependencies
+      - name: Install kernel build dependencies
+        run: |
+          cd workdir
+
+          sudo mk-build-deps -ir "$BUILD_DIR/debian/control"
+
+      # 8. Build kernel packages
+      - name: Build PVE kernel
+        run: |
+          cd workdir
+
+          echo "Starting kernel compilation..."
+
+          df -h /
+
+          make deb
+
+          echo "Kernel compilation completed"
+
+      # 9. Collect kernel and headers packages
+      - name: Collect kernel packages
+        run: |
+          mkdir -p output
+
+          find workdir -maxdepth 1 -type f \
+            \( \
+              -name 'proxmox-kernel-*-acs-pve_*.deb' \
+              -o \
+              -name 'proxmox-headers-*-acs-pve_*.deb' \
+            \) \
+            -exec cp -v {} output/ \;
+
+          if ! compgen -G "output/proxmox-kernel-*.deb" > /dev/null; then
+            echo "ERROR: Kernel package not generated"
+            exit 1
+          fi
+
+          if ! compgen -G "output/proxmox-headers-*.deb" > /dev/null; then
+            echo "ERROR: Kernel headers not generated"
+            exit 1
+          fi
+
+          echo "================================"
+          echo "Generated packages"
+          echo "================================"
+
+          ls -lh output/
+
+          sha256sum output/*.deb > output/SHA256SUMS
+
+      # 10. Upload artifacts
+      - name: Upload kernel packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: PVE9-J3455-ACS-Kernel
+          path: output/
+          if-no-files-found: error
+          retention-days: 30
